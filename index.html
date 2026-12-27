@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signal Room • DIY Pedal</title>
+<style>
+*{box-sizing:border-box}
+body{background:#101513;color:#f6f1df;margin:0;font:15px system-ui,sans-serif;color-scheme:dark}
+main{width:min(1150px,94%);margin:5vh auto}
+header,nav,footer,.row{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+header{justify-content:space-between;border-bottom:1px solid #414943;padding-bottom:20px}
+h1{font-size:clamp(34px,5vw,60px);letter-spacing:-.06em;margin:4px 0}
+small,b,output{font: bold 12px ui-monospace,monospace;letter-spacing:.06em}
+small{color:#a6e6bd;text-transform:uppercase}
+button,select,.file,input[type=text]{font:inherit;border-radius:7px;padding:10px 14px;border:1px solid #47524c;background:#212925;max-width:100%}
+button,.file,select,input[type=range]{cursor:pointer}
+button:hover,.file:hover{border-color:white;background:#35433a}
+button:disabled{opacity:.5;cursor:default}
+#start,button[aria-pressed=true]{background:#acf0c3;color:#122318;font-weight:700}
+#stop{color:#ffb397}
+nav{margin:22px 0}
+#rack{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:14px;margin:16px 0 24px}
+article{background:linear-gradient(140deg,#28312e,#1a201e);border-radius:12px;border:1px solid #424c46;border-top:5px solid var(--ink);padding:18px;box-shadow:0 6px 12px #0003}
+article.off{opacity:.62}
+h2{font-size:22px;letter-spacing:-.04em;color:var(--ink);margin:10px 0 18px}
+article button{padding:5px 10px}
+article label{display:block;font-size:14px;margin:14px 0}
+output{float:right;color:var(--ink)}
+input[type=range]{width:100%;accent-color:var(--ink,#acf0c3);margin:8px 0 0}
+#status,p{color:#bfcbc4;line-height:1.55;overflow-wrap:anywhere}
+#path{line-height:2;color:#f5cc8c}
+meter{width:120px}
+footer{padding:18px 0;border-top:1px solid #414943}
+.file:focus-within{outline:2px solid white}
+.file input{position:absolute;width:1px;height:1px;opacity:0}
+</style>
+<main>
+<header><div><small>DIY PEDAL &nbsp; / &nbsp; 01</small><h1>Signal Room</h1></div>
+<div class="row"><label>Master <input id="level" type="range" min="0" max="100" value="0"></label>
+<button id="start">Enable guitar</button><button id="stop" disabled>Stop</button></div></header>
+<nav><select id="device" aria-label="Audio input"><option value="">System input</option></select>
+<select id="channel" aria-label="Channel"><option value="0">Input 1</option><option value="1">Input 2</option></select>
+<b>IN</b><meter id="meter" min="0" max="1" high=".85" optimum=".3"></meter>
+<button id="bypass" aria-pressed="false">Dry only</button></nav>
+<div id="status" role="status">Use headphones. Select the interface as your Mac output and turn Direct Monitor off. Enable once to list inputs. Raise Master after checking the device.</div>
+<nav><select id="preset" aria-label="Rig"></select><button id="reset">Reload rig</button>
+<input type="text" id="title" placeholder="New rig name" maxlength="32" aria-label="New rig name"><button id="save">Save copy</button></nav>
+<b id="path"></b>
+<section id="rack"></section>
+<footer>
+<label class="file">Load amp (.nam)<input id="nam" type="file" accept=".nam"></label>
+<label class="file">Load cab (.wav)<input id="ir" type="file" accept=".wav"></label>
+<button id="clear">Unload files</button>
+</footer>
+<small id="assets"></small>
+<p>Use a single-layer mono LSTM amp at your session rate, up to 16 hidden units. For a full rig capture, turn Cabinet off. Files apply to every rig until unloaded or the page closes. Saved rigs keep settings and order on this browser only.</p>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const say=msg=>$('status').textContent=msg;
+
+// Each stage processes one mono sample and keeps its state between audio blocks.
+function neural(model,rate){
+  const {architecture,config,weights:w,sample_rate}=model;
+  const n=config?.hidden_size;
+  if(architecture!=='LSTM'||config.num_layers!==1||config.input_size!==1||
+     !Number.isInteger(n)||n<1||n>16||!Array.isArray(w)||
+     w.length!==4*n*(n+1)+7*n+1||!w.every(Number.isFinite))
+    throw Error('Expected a mono, one-layer LSTM .nam with 1–16 hidden units.');
+  if(sample_rate!==rate) throw Error('Model needs '+sample_rate+' Hz. Session is '+rate+' Hz.');
+  const bias=4*n*(n+1), hidden=bias+4*n, head=hidden+2*n;
+  const h=w.slice(hidden,hidden+n), c=w.slice(hidden+n,head), g=new Float64Array(4*n);
+  const sigmoid=x=>1/(1+Math.exp(-x));
+  return x=>{
+    let k=0,y=w[head+n];
+    for(let j=0;j<4*n;j++){
+      let v=w[bias+j]+x*w[k++];
+      for(let i=0;i<n;i++)v+=h[i]*w[k++];
+      g[j]=v;
+    }
+    for(let i=0;i<n;i++){
+      c[i]=sigmoid(g[n+i])*c[i]+sigmoid(g[i])*Math.tanh(g[2*n+i]);
+      h[i]=sigmoid(g[3*n+i])*Math.tanh(c[i]);
+      y+=h[i]*w[head+i];
+    }
+    return y;
+  };
+}
+
+function stages(rate){
+  const pole=hz=>1-Math.exp(-2*Math.PI*hz/rate);
+  const low=hz=>{
+    let v=0; const a=pole(hz);
+    return x=>v+=a*(x-v);
+  };
+  const delay=new Float32Array(rate), dark=low(3200),bass=low(95),top=low(4900),
+        roll=low(5100),voice=low(1900),dc=low(26),body=low(750);
+  let pos=0,phase=0,env=0,ms=350;
+  const attack=pole(42),release=pole(1.8),slew=pole(9);
+  const combs=[.0297,.0371,.0411,.0437].map(t=>{
+    const line=new Float32Array(Math.round(rate*t)), damp=low(4400);
+    let i=0;
+    return (x,decay)=>{
+      const y=line[i];
+      line[i]=x+damp(y)*decay;
+      i=(i+1)%line.length;
+      return y;
+    };
+  });
+  return {
+    Comp(x,[amount,makeup]){
+      const a=Math.abs(x);
+      env+=(a-env)*(a>env?attack:release);
+      return x*(1+makeup*.02)/(1+amount*.075*env);
+    },
+    Ember(x,[gain,tone]){
+      const v=Math.tanh(x*(1+gain*.3))*.36;
+      const warm=voice(v);
+      return warm+(v-warm)*tone*.01;
+    },
+    Amp(x,[drive,level],model){
+      const v=x*(1+drive*.09);
+      const y=model?model(v):.42*Math.tanh(v+.18*body(v));
+      return (y-dc(y))*level*.02;
+    },
+    Cabinet(x,[bright]){
+      const v=top(x-bass(x));
+      const rounded=roll(v);
+      return rounded+(v-rounded)*bright*.01;
+    },
+    Pulse(x,[speed,depth]){
+      phase=(phase+speed*.1/rate)%1;
+      return x*(1-depth*.005*(1+Math.sin(phase*2*Math.PI)));
+    },
+    Echo(x,[time,feedback,mix]){
+      ms+=(time-ms)*slew;
+      const tap=(pos-Math.round(ms*rate/1000)+rate)%rate;
+      const y=dark(delay[tap]);
+      delay[pos]=x+y*feedback*.01;
+      pos=(pos+1)%rate;
+      return x+y*mix*.01;
+    },
+    Room(x,[decay,mix]){
+      let y=0;
+      for(const comb of combs)y+=comb(x,decay*.009);
+      return x+y*mix*.0025;
+    }
+  };
+}
+
+function processor(){
+  class Board extends AudioWorkletProcessor{
+    constructor(){
+      super();
+      this.fx=stages(sampleRate);
+      this.chain=[];
+      this.port.onmessage=({data})=>{
+        if(data.chain)this.chain=data.chain;
+        if('model' in data)this.model=data.model?neural(data.model,sampleRate):null;
+      };
+    }
+    process(inputs,outputs){
+      const out=outputs[0][0],input=inputs[0][0];
+      for(let i=0;i<out.length;i++){
+        let x=input?.[i]??0;
+        for(const item of this.chain)x=this.fx[item.id](x,item.values,this.model);
+        out[i]=Number.isFinite(x)?Math.max(-2,Math.min(2,x)):0;
+      }
+      return true;
+    }
+  }
+  registerProcessor('board',Board);
+}
+const specs={
+  Comp:['#bae5ae',['Amount'],['Makeup']],
+  Ember:['#ff9d78',['Drive'],['Tone']],
+  Amp:['#f2cc8a',['Gain'],['Level']],
+  Cabinet:['#dcbaa2',['Brightness']],
+  Pulse:['#beaaff',['Rate',1,100,'Hz'],['Depth']],
+  Echo:['#86cfed',['Time',40,850,'ms'],['Feedback',0,85],['Mix']],
+  Room:['#9ce3cc',['Decay'],['Mix']]
+};
+function rig(values,off){
+  return Object.keys(specs).map((id,i)=>({id,on:!off.includes(id),values:values[i]}));
+}
+const rigs=new Map([
+  ['01 · Glass clean',rig([[40,30],[14,65],[8,52],[52],[27,38],[310,21,16],[62,23]],['Ember','Pulse'])],
+  ['02 · Long sustain',rig([[54,44],[62,45],[31,38],[34],[39,17],[440,38,33],[76,19]],['Pulse'])],
+  ['03 · Night pulse',rig([[30,24],[23,68],[19,42],[70],[45,68],[360,52,38],[85,40]],[])]
+]);
+const key='signal-room-v1';
+let saved=[];
+try{
+  saved=JSON.parse(localStorage.getItem(key)||'[]');
+  if(!Array.isArray(saved))saved=[];
+  for(const [name,data] of saved)rigs.set(name,data);
+}catch{saved=[]}
+for(const name of rigs.keys())$('preset').add(new Option(name,name));
+let chain,ctx,stream,split,source,pre,post,cab,master,meter,model,ir,route,frame;
+let dry=false,ampName='',cabName='';
+function sync(){
+  const active=chain.filter(s=>s.on);
+  const cut=ir?active.findIndex(s=>s.id==='Cabinet'):-1;
+  const mode=dry?'dry':cut<0?'basic':'ir';
+  $('path').textContent=['IN',...(dry?[]:active.map(s=>s.id)),'OUT'].join('   →   ');
+  $('assets').textContent=(ampName||'Soft-clip amp')+'  /  '+(cabName||'Filtered cabinet');
+  if(!pre)return;
+  pre.port.postMessage({chain:cut<0?active:active.slice(0,cut)});
+  post.port.postMessage({chain:cut<0?[]:active.slice(cut+1)});
+  if(route===mode)return;
+  route=mode;
+  for(const node of [meter,pre,cab,post])node.disconnect();
+  if(dry)meter.connect(master);
+  else if(cut<0)meter.connect(pre).connect(master);
+  else meter.connect(pre).connect(cab).connect(post).connect(master);
+}
+function draw(){
+  $('rack').replaceChildren();
+  chain.forEach((s,i)=>{
+    const box=document.createElement('article');
+    const [color,...params]=specs[s.id];
+    box.style.setProperty('--ink',color);
+    box.className=s.on?'':'off';
+    box.innerHTML='<div class="row"><b>0'+(i+1)+'</b><button></button><button>←</button><button>→</button></div><h2></h2>';
+    box.querySelector('h2').textContent=s.id;
+    const [toggle,left,right]=box.querySelectorAll('button');
+    toggle.textContent=s.on?'On':'Off';
+    toggle.setAttribute('aria-pressed',s.on);
+    toggle.setAttribute('aria-label','Toggle '+s.id);
+    toggle.onclick=()=>{s.on=!s.on;draw()};
+    for(const [button,j] of [[left,i-1],[right,i+1]]){
+      button.disabled=!chain[j];
+      button.setAttribute('aria-label','Move '+s.id+(j<i?' earlier':' later'));
+      button.onclick=()=>{[chain[i],chain[j]]=[chain[j],chain[i]];draw()};
+    }
+    if(ir&&s.id==='Cabinet')box.append('IR active · '+cabName);
+    else params.forEach(([label,min=0,max=100,unit='%'],j)=>{
+      const row=document.createElement('label'),val=document.createElement('output'),slider=document.createElement('input');
+      Object.assign(slider,{type:'range',min,max,value:s.values[j]});
+      const show=()=>val.textContent=(unit==='Hz'?(+slider.value/10).toFixed(1):slider.value)+' '+unit;
+      slider.oninput=()=>{s.values[j]=+slider.value;show();sync()};
+      show();row.append(label,val,slider);box.append(row);
+    });
+    $('rack').append(box);
+  });
+  sync();
+}
+function recall(){chain=structuredClone(rigs.get($('preset').value));draw()}
+$('preset').onchange=$('reset').onclick=recall;
+$('save').onclick=()=>{
+  const name=$('title').value.trim();
+  if(!name||rigs.has(name))return say('Enter a new, unique rig name.');
+  const copy=structuredClone(chain);
+  try{localStorage.setItem(key,JSON.stringify([...saved,[name,copy]]))}
+  catch{return say('Browser storage unavailable. Could not save.')}
+  saved.push([name,copy]);rigs.set(name,copy);
+  $('preset').add(new Option(name,name,true,true));$('title').value='';say('Saved '+name);
+};
+$('bypass').onclick=()=>{dry=!dry;$('bypass').setAttribute('aria-pressed',dry);sync()};
+$('level').oninput=()=>master?.gain.setTargetAtTime(+$('level').value/100,ctx.currentTime,.01);
+function connectChannel(){
+  split.disconnect();
+  split.connect(meter,+$('channel').value);
+}
+$('channel').onchange=()=>{if(split)connectChannel()};
+async function devices(){
+  const id=stream?.getAudioTracks()[0]?.getSettings().deviceId||$('device').value;
+  const list=await navigator.mediaDevices.enumerateDevices();
+  $('device').replaceChildren(new Option('System input',''));
+  for(const d of list)if(d.kind==='audioinput'&&d.deviceId)
+    $('device').add(new Option(d.label||'Audio interface',d.deviceId,false,d.deviceId===id));
+}
+function stop(){
+  $('level').value=0;
+  cancelAnimationFrame(frame);
+  stream?.getTracks().forEach(t=>t.stop());
+  ctx?.close();
+  ctx=stream=split=pre=post=meter=master=cab=source=route=null;
+  $('meter').value=0;
+  $('start').disabled=$('device').disabled=false;
+  $('stop').disabled=true;
+  say('Stopped. Choose the interface and enable guitar to resume.');
+}
+$('stop').onclick=stop;
+window.addEventListener('pagehide',stop);
+function sendModel(){
+  for(const block of [pre,post])block?.port.postMessage({model});
+}
+function setIR(){
+  cab?.disconnect();
+  cab=ctx.createConvolver();
+  if(ir)cab.buffer=ir;
+  route=null;
+}
+$('start').onclick=async()=>{
+  $('start').disabled=$('device').disabled=true;
+  try{
+    ctx=new AudioContext({latencyHint:'interactive'});
+    await ctx.resume();
+    if(model)neural(model,ctx.sampleRate);
+    if(ir&&ir.sampleRate!==ctx.sampleRate)throw Error('Unload files and reload the IR for this session rate.');
+    const code=[neural,stages,'('+processor.toString()+')()'].join('\n');
+    const url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
+    try{await ctx.audioWorklet.addModule(url)}finally{URL.revokeObjectURL(url)}
+    stream=await navigator.mediaDevices.getUserMedia({audio:{
+      deviceId:$('device').value?{exact:$('device').value}:undefined,
+      echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:{ideal:2}
+    }});
+    await devices();
+    const track=stream.getAudioTracks()[0];
+    track.onended=stop;
+    source=ctx.createMediaStreamSource(stream);
+    split=ctx.createChannelSplitter(2);
+    meter=ctx.createAnalyser();
+    source.connect(split);connectChannel();
+    const make=()=>new AudioWorkletNode(ctx,'board',{outputChannelCount:[1]});
+    pre=make();post=make();sendModel();setIR();
+    master=ctx.createGain();master.gain.value=0;
+    master.connect(ctx.destination);$('level').oninput();sync();
+    const samples=new Float32Array(meter.fftSize);
+    function tick(){
+      meter.getFloatTimeDomainData(samples);
+      let peak=0;
+      for(const x of samples)peak=Math.max(Math.abs(x),peak);
+      $('meter').value=peak;frame=requestAnimationFrame(tick);
+    }
+    tick();$('stop').disabled=false;
+    say(track.label+' · '+ctx.sampleRate+' Hz · '+(track.getSettings().channelCount||'?')+' channel(s). Check the input, then raise Master. Stop to switch devices.');
+  }catch(e){stop();say(e.message+' Check microphone access and use Chrome on localhost.')}
+};
+for(const id of ['nam','ir'])$(id).onchange=async e=>{
+  const file=e.target.files[0];e.target.value='';
+  if(!file)return;
+  try{
+    if(!pre)throw Error('Enable guitar before loading a file.');
+    if(file.size>4000000)throw Error('Choose a file under 4 MB.');
+    const session=ctx;
+    if(id==='nam'){
+      const parsed=JSON.parse(await file.text());
+      if(ctx!==session)return;
+      neural(parsed,ctx.sampleRate);model=parsed;ampName=file.name;sendModel();
+    }else{
+      const buffer=await session.decodeAudioData(await file.arrayBuffer());
+      if(ctx!==session)return;
+      if(buffer.duration>2||buffer.numberOfChannels!==1)throw Error('Use a mono cabinet IR up to two seconds long.');
+      ir=buffer;cabName=file.name;setIR();
+    }
+    draw();say('Loaded '+file.name);
+  }catch(err){say(err.message)}
+};
+$('clear').onclick=()=>{model=ir=null;ampName=cabName='';sendModel();if(pre)setIR();draw()};
+recall();
+devices().catch(()=>say('Open on localhost and allow audio input.'));
+</script>
+</html>
